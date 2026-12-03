@@ -2,13 +2,19 @@ import dataclasses
 import json
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Optional, Any, Tuple
 
 import numpy as np
 
+_REPO_SRC = str(Path(__file__).resolve().parents[2] / "src")
+if _REPO_SRC not in sys.path:
+    sys.path.insert(0, _REPO_SRC)
+
 from openpi_client import websocket_client_policy as _websocket_client_policy
+from scripted_control.compiler import format_vla_prompt
 from utils import (
     pack_buffer,
     check_args,
@@ -19,7 +25,7 @@ from utils import (
 )
 from utils import RolloutRecorder
 from env_runner import EnvRunner
-from subgoal_predictor import build_subgoal_predictor, SubgoalPredictorBase
+from subgoal_predictor import build_subgoal_predictor, SubgoalPredictorBase, ScriptedFrontierPredictor
 
 # qwen3-vl environment variables
 os.environ['IMAGE_MAX_TOKEN_NUM'] = '256'
@@ -62,6 +68,27 @@ class Args:
     # this can accelerate the evaluation process for symbolic memory
     # In our experiments, we just set this to 1
 
+    # Phase 1 Scripted Hierarchical Control (frozen-clock, dual-provider Gemini/OpenAI, done_head + stall triggers)
+    use_scripted: bool = False
+    scripted_provider: str = "gemini"     # "gemini" or "openai"
+    scripted_model_name: str = ""         # empty -> provider default (gemini-2.5-pro / gpt-4o)
+    scripted_base_url: str = ""           # optional OpenAI-compatible base URL
+    pure_one_turn: bool = False           # disable mid-episode replans (1.00 calls/ep ablation)
+    use_retrieval: bool = False
+    retrieval_store_dir: str = ""
+    retrieval_min_similarity: float = 0.82
+    retrieval_top_k: int = 2
+    retrieval_exclude_tasks: str = ""
+    enable_done_head: bool = True
+    done_threshold: float = 0.65
+    done_consecutive_chunks: int = 2
+    min_chunks_before_done: int = 2
+    enable_stall_trigger: bool = True
+    stall_window_chunks: int = 4
+    enable_timeout_trigger: bool = True
+    max_chunks_per_script: int = 35
+    max_replans_per_episode: int = 3
+
 
 
 class EpisodeEvaluator:
@@ -74,7 +101,8 @@ class EpisodeEvaluator:
         env_runner: EnvRunner,
         subgoal_predictor: SubgoalPredictorBase,
         video_save_dir: Path,
-    ) -> str:
+    ) -> Tuple[str, dict[str, Any]]:
+        ep_t0 = time.monotonic()
         client = _websocket_client_policy.MMEVLAWebsocketClientPolicy(
             self.args.host, self.args.port
         )
@@ -91,12 +119,22 @@ class EpisodeEvaluator:
         success_flag = "unknown"
         subgoal = None
         last_subgoal = None
+        last_done_prob: Optional[float] = None
 
         while True:
             subgoal_predictor.step(epstate)
 
             if not epstate.action_plan:
-                if epstate.count % self.args.subgoal_keep_period == 0 or last_subgoal is None:
+                if isinstance(subgoal_predictor, ScriptedFrontierPredictor):
+                    subgoal, has_api_error = subgoal_predictor.get_subgoal(
+                        epstate.count,
+                        subgoal,
+                        last_subgoal,
+                        robot_state=robot_state,
+                        front_image=img,
+                        done_prob=last_done_prob,
+                    )
+                elif epstate.count % self.args.subgoal_keep_period == 0 or last_subgoal is None:
                     subgoal, has_api_error = subgoal_predictor.get_subgoal(
                         epstate.count,
                         subgoal,
@@ -109,8 +147,17 @@ class EpisodeEvaluator:
                 if has_api_error:
                     break
 
-                action_chunk = self.get_action_chunk(
-                    client, epstate, img, wrist_img, robot_state, prompt, subgoal, 
+                # In scripted mode, route the compiled macro-script through `prompt` so
+                # `perceptual-framesamp-modul` receives BOTH perceptual memory and the script.
+                if self.args.use_scripted and subgoal is not None:
+                    vla_prompt = format_vla_prompt(prompt, subgoal)
+                    vla_subgoal = None
+                else:
+                    vla_prompt = prompt
+                    vla_subgoal = subgoal
+
+                action_chunk, last_done_prob = self.get_action_chunk(
+                    client, epstate, img, wrist_img, robot_state, vla_prompt, vla_subgoal, 
                     exec_horizon=self.args.obs_horizon
                 )
 
@@ -141,14 +188,22 @@ class EpisodeEvaluator:
             if stop_flag:
                 break
 
+        wall_clock_s = time.monotonic() - ep_t0
+        ep_metrics: dict[str, Any] = {
+            "wall_clock_s": round(wall_clock_s, 3),
+            "env_steps": epstate.count,
+        }
+        if isinstance(subgoal_predictor, ScriptedFrontierPredictor):
+            ep_metrics.update(subgoal_predictor.get_episode_metrics())
+
         if success_flag == "unknown":
-            return "unknown"
+            return "unknown", ep_metrics
 
         video_filename = f"{env_runner.env_id}_ep{env_runner.episode_id}_{success_flag}_{task_goal}_{env_runner.difficulty}.mp4"
         recorder.save_video(video_filename)
 
         subgoal_predictor.end_episode(epstate, success_flag)
-        return success_flag
+        return success_flag, ep_metrics
 
 
     def init_episode(
@@ -191,7 +246,7 @@ class EpisodeEvaluator:
         prompt: str,
         subgoal: Optional[str],
         exec_horizon: int,
-    ) -> list:
+    ) -> Tuple[Any, Optional[float]]:
         if self.args.use_history:
             resp = client.add_buffer(pack_buffer(
                 state.image_buffer,
@@ -212,8 +267,10 @@ class EpisodeEvaluator:
             element['simple_subgoal'] = subgoal
             element['grounded_subgoal'] = subgoal
 
-        action_chunk = client.infer(element)["actions"]
-        return action_chunk[:exec_horizon]
+        infer_out = client.infer(element)
+        action_chunk = infer_out["actions"]
+        done_prob = infer_out.get("done_prob", None)
+        return action_chunk[:exec_horizon], (float(done_prob) if done_prob is not None else None)
 
 
 def setup_save_directory(args: Args) -> Path:
@@ -225,7 +282,12 @@ def setup_save_directory(args: Args) -> Path:
         / f"seed{args.model_seed}"
     )
 
-    if args.subgoal_type in SUBGOAL_TYPES:
+    if args.use_scripted:
+        suffix = f"scripted_{args.scripted_provider}"
+        if args.pure_one_turn:
+            suffix += "_1turn"
+        save_dir = save_dir / suffix
+    elif args.subgoal_type in SUBGOAL_TYPES:
         if args.use_gemini:
             save_dir = save_dir / "gemini"
         elif args.use_qwenvl:
@@ -287,6 +349,11 @@ def evaluate(args: Args):
     video_save_dir = save_dir / "videos"
 
     log_dict = setup_log_dict(save_dir, args)
+    metrics_path = save_dir / "metrics.json"
+    metrics_dict: dict[str, dict[str, Any]] = {}
+    if metrics_path.exists():
+        with open(metrics_path, "r") as f:
+            metrics_dict = json.load(f)
 
     if args.only_tasks:
         task_names = args.only_tasks.split(",")
@@ -320,18 +387,21 @@ def evaluate(args: Args):
                 print(f"\n[robomme] env for task {task_name} episode {episode_id} setup finished")
 
                 try:
-                    success_flag = evaluator.eval_each_episode(env_runner, subgoal_predictor, video_save_dir)
+                    success_flag, ep_metrics = evaluator.eval_each_episode(env_runner, subgoal_predictor, video_save_dir)
                     if success_flag == "unknown":
-                        log_dict[task_name][episode_id] = "error"
+                        log_dict[task_name][str(episode_id)] = "error"
                     else:
-                        log_dict[task_name][episode_id] = success_flag == "success"
+                        log_dict[task_name][str(episode_id)] = success_flag == "success"
+                        metrics_dict.setdefault(task_name, {})[str(episode_id)] = ep_metrics
                 except Exception as e:
                     print(f"Error evaluating episode {episode_id} for task {task_name}: {e}")
-                    log_dict[task_name][episode_id] = "error"
+                    log_dict[task_name][str(episode_id)] = "error"
 
                 env_runner.close_env()
                 with open(save_dir / "progress.json", "w") as f:
                     json.dump(log_dict, f, indent=2)
+                with open(metrics_path, "w") as f:
+                    json.dump(metrics_dict, f, indent=2)
 
                 if success_flag == "unknown":
                     print("API calling error, aborting...")
@@ -349,6 +419,16 @@ def evaluate(args: Args):
             final_results["total_success_rate"] = (
                 sum(final_results["success_rate"].values()) / len(final_results["success_rate"].values())
             )
+            all_ep_metrics = [
+                m for task_m in metrics_dict.values() for m in task_m.values() if isinstance(m, dict)
+            ]
+            if all_ep_metrics:
+                final_results["avg_wall_clock_s"] = sum(m.get("wall_clock_s", 0.0) for m in all_ep_metrics) / len(all_ep_metrics)
+                final_results["avg_env_steps"] = sum(m.get("env_steps", 0) for m in all_ep_metrics) / len(all_ep_metrics)
+                s2_entries = [m for m in all_ep_metrics if "s2_calls" in m]
+                if s2_entries:
+                    final_results["avg_s2_calls"] = sum(m["s2_calls"] for m in s2_entries) / len(s2_entries)
+                    final_results["avg_s2_latency_s"] = sum(m["s2_latency_s"] for m in s2_entries) / len(s2_entries)
             with open(save_dir / "log.json", "w") as f:
                 json.dump(final_results, f, indent=2)
         except Exception as e:

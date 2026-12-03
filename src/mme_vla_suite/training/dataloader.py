@@ -43,6 +43,12 @@ def create_data_loader(
     num_batches: int | None = None,
     num_workers: int = 0,
     seed: int = 0,
+    use_scripted_prompts: bool = False,
+    scripts_manifest_path: str | None = None,
+    turn0_sample_prob: float = 0.70,
+    grounding_jitter_px: int = 8,
+    only_tasks: tuple[str, ...] = (),
+    exclude_tasks: tuple[str, ...] = (),
 ) -> DataLoader[tuple[HistAugObservation, _model.Actions]]:
     
     history_config = get_history_config(history_config)
@@ -51,7 +57,13 @@ def create_data_loader(
         dataset_path=dataset_path,
         data_config=data_config, 
         history_config=history_config, 
-        action_horizon=action_horizon
+        action_horizon=action_horizon,
+        use_scripted_prompts=use_scripted_prompts,
+        scripts_manifest_path=scripts_manifest_path,
+        turn0_sample_prob=turn0_sample_prob,
+        grounding_jitter_px=grounding_jitter_px,
+        only_tasks=only_tasks,
+        exclude_tasks=exclude_tasks,
     )
     
     dataset = transform_dataset(

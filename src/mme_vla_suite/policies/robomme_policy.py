@@ -73,6 +73,10 @@ class RoboMMEInputs(transforms.DataTransformFn):
             "simple_subgoal": data.get("simple_subgoal", None),
             "grounded_subgoal": data.get("grounded_subgoal", None),
         }
+        if data.get("done_label", None) is not None:
+            inputs["done_label"] = np.asarray(data["done_label"], dtype=np.float32)
+        if data.get("done_mask", None) is not None:
+            inputs["done_mask"] = np.asarray(data["done_mask"], dtype=np.float32)
 
         # Pad actions to the model action dimension. Keep this for your own dataset.
         # Actions are only available during training.

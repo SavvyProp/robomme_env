@@ -2,6 +2,9 @@ ninja==1.13.0
 deepspeed==0.18.3 
 google-genai==1.56.0 
 google-generativeai==0.8.6 
+openai>=1.60.0
+pydantic>=2.7.0
+faiss-cpu>=1.8.0
 ms_swift==3.11.1 
 qwen-vl-utils==0.0.14 
 transformers==4.57.3 

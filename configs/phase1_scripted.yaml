@@ -1,0 +1,46 @@
+# Phase 1 Configuration: Scripted Hierarchical Control (Frozen Clock + SFT + done_head)
+# Warm-started full fine-tuning from Yinpei/perceptual-framesamp-modul on ~200 stratified episodes.
+
+dataset:
+  target_total_episodes: 200        # Option A: ~12-13 stratified episodes/task across all 16 tasks
+  compact_4x4_only: true            # Save only image_emb_4x4 (~9x smaller features/)
+  jpeg_rgb: true                    # JPEG-encode front/wrist RGB in .pkl (~10x smaller data/)
+  jpeg_quality: 95
+  done_window_frames: 5             # Label done=1 on the last 5 frames of each script segment
+  turn0_sample_prob: 0.70           # 70% Turn-0/primary segment, 30% mid-episode suffix recovery
+  grounding_jitter_px: 8            # Multi-point truncated Gaussian jitter on every <y, x>
+  reveal_mode: split                # "split" (uses done_head, ~1.19 calls/ep) or "branch"
+
+system1:
+  train_config: mme_vla_suite_scripted
+  history_config: perceptual-framesamp-modul.yaml
+  init_checkpoint: runs/ckpts/mme_vla_suite/perceptual-framesamp-modul/79999/params
+  max_token_len: 256
+  use_done_head: true
+  done_loss_weight: 0.2
+  done_pos_weight: 10.0             # Compensate for sparse boundary positives in BCE
+  peak_lr: 2.0e-5                   # Low-LR full fine-tuning from pretrained framesamp-modul
+  warmup_steps: 500
+  num_train_steps: 8000             # ~6-10 epochs over ~70k-80k execution steps at batch_size=64
+  batch_size: 64
+
+system2:
+  provider: gemini                  # "gemini" or "openai"
+  gemini_model: gemini-2.5-pro
+  openai_model: gpt-4o
+  use_retrieval: false              # Flip to true after building Turn-0 retrieval index
+  retrieval_min_similarity: 0.82
+  retrieval_top_k: 2
+
+triggers:
+  enable_done_head: true
+  done_threshold: 0.65
+  done_consecutive_chunks: 2
+  min_chunks_before_done: 2
+  enable_stall_trigger: true
+  stall_window_chunks: 4
+  stall_joint_delta_eps: 0.025
+  stall_image_delta_eps: 1.5
+  enable_timeout_trigger: true
+  max_chunks_per_script: 35
+  max_replans_per_episode: 3

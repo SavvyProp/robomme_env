@@ -34,6 +34,10 @@ class HistAugObservation(_Observation):
     symbolic_tokenized_prompt: at.Int[at.Array, "b l2"] | None = None
     symbolic_tokenized_prompt_mask: at.Bool[at.Array, "b l2"] | None = None
 
+    # for built-in script completion head (SeqVLA-style done_head)
+    done_label: at.Float[at.Array, " b"] | None = None
+    done_mask: at.Float[at.Array, " b"] | None = None
+
     @classmethod
     def from_dict(cls, data: at.PyTree[ArrayT]) -> "HistAugObservation":
         parent_obs = super().from_dict(data)
@@ -59,6 +63,8 @@ class HistAugObservation(_Observation):
             symbolic_tokenized_prompt_mask=data.get(
                 "symbolic_tokenized_prompt_mask", None
             ),
+            done_label=data.get("done_label", None),
+            done_mask=data.get("done_mask", None),
         )
 
     def to_dict(self) -> at.PyTree[ArrayT]:
@@ -73,6 +79,8 @@ class HistAugObservation(_Observation):
         result["recur_state_emb"] = self.recur_state_emb
         result["symbolic_tokenized_prompt"] = self.symbolic_tokenized_prompt  #  subgoal
         result["symbolic_tokenized_prompt_mask"] = self.symbolic_tokenized_prompt_mask
+        result["done_label"] = self.done_label
+        result["done_mask"] = self.done_mask
         return result
 
     def to_base_obs(self) -> _Observation:
@@ -100,6 +108,8 @@ class HistAugObservation(_Observation):
         recur_state_emb: at.Float[ArrayT, "*b t d3"] | None = None,
         symbolic_tokenized_prompt: at.Int[ArrayT, "*b l d5"] | None = None,
         symbolic_tokenized_prompt_mask: at.Bool[ArrayT, "*b l d6"] | None = None,
+        done_label: at.Float[ArrayT, "*b"] | None = None,
+        done_mask: at.Float[ArrayT, "*b"] | None = None,
     ) -> "HistAugObservation":
         return HistAugObservation(
             images=base_obs.images,
@@ -119,6 +129,8 @@ class HistAugObservation(_Observation):
             recur_state_emb=recur_state_emb,
             symbolic_tokenized_prompt=symbolic_tokenized_prompt,
             symbolic_tokenized_prompt_mask=symbolic_tokenized_prompt_mask,
+            done_label=done_label,
+            done_mask=done_mask,
         )
 
 
@@ -146,4 +158,6 @@ def preprocess_observation(
         recur_state_emb=observation.recur_state_emb,
         symbolic_tokenized_prompt=observation.symbolic_tokenized_prompt,
         symbolic_tokenized_prompt_mask=observation.symbolic_tokenized_prompt_mask,
+        done_label=observation.done_label,
+        done_mask=observation.done_mask,
     )

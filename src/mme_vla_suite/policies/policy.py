@@ -36,6 +36,10 @@ class MME_VLA_Policy:
         self._metadata = metadata or {}
 
         self._sample_actions = nnx_utils.module_jit(model.sample_actions)
+        self._use_done_head = bool(getattr(model, "use_done_head", False))
+        self._sample_actions_with_done = (
+            nnx_utils.module_jit(model.sample_actions_with_done) if self._use_done_head else None
+        )
         self._vision_encode = nnx_utils.module_jit(model.vision_encode)
         
         
@@ -88,14 +92,21 @@ class MME_VLA_Policy:
         self._rng, sample_rng = jax.random.split(self._rng)
     
         start_time = time.monotonic()
+        done_prob = None
+        if self._use_done_head and self._sample_actions_with_done is not None:
+            actions, done_prob = self._sample_actions_with_done(sample_rng, observation, **self._sample_kwargs)
+        else:
+            actions = self._sample_actions(sample_rng, observation, **self._sample_kwargs)
         outputs = {
             "state": observation.state,
-            "actions": self._sample_actions(sample_rng, observation, **self._sample_kwargs),
+            "actions": actions,
         }
         model_time = time.monotonic() - start_time
         outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)      
         outputs = self._output_transform(outputs)
         outputs["infer_time_ms"] = model_time * 1000
+        if done_prob is not None:
+            outputs["done_prob"] = float(np.asarray(done_prob)[0])
         
         return outputs
     

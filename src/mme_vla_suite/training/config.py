@@ -334,32 +334,33 @@ class RoboMMEDataConfig(DataConfigFactory):
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_dict = {
+            "observation/image": "image",
+            "observation/wrist_image": "wrist_image",
+            "observation/state": "state",
+            "actions": "actions",
+            "prompt": "prompt",
+            # ---- New added keys ----
+            # perceptual memory
+            "static_image_emb": "static_image_emb", # (b, l, d1)
+            "static_pos_emb": "static_pos_emb", # (b, l, d2)
+            "static_state_emb": "static_state_emb", # (b, l, d3)
+            "static_mask": "static_mask", # (b, l)
+            # recurrent memory
+            "recur_image_emb": "recur_image_emb", # (b, t, v, p, d1)
+            "recur_pos_emb": "recur_pos_emb", # (b, t, v, p, d2)
+            "recur_state_emb": "recur_state_emb", # (b, t, d3)
+            "recur_mask": "recur_mask",
+            # symbolic memory
+            "simple_subgoal": "simple_subgoal",
+            "grounded_subgoal": "grounded_subgoal",
+        }
+        if getattr(model_config, "use_done_head", False):
+            repack_dict["done_label"] = "done_label"
+            repack_dict["done_mask"] = "done_mask"
+
         repack_transform = _transforms.Group(
-            inputs=[
-                _transforms.RepackTransform(
-                    {
-                        "observation/image": "image",
-                        "observation/wrist_image": "wrist_image",
-                        "observation/state": "state",
-                        "actions": "actions",
-                        "prompt": "prompt",
-                        # ---- New added keys ----
-                        # perceptual memory
-                        "static_image_emb": "static_image_emb", # (b, l, d1)
-                        "static_pos_emb": "static_pos_emb", # (b, l, d2)
-                        "static_state_emb": "static_state_emb", # (b, l, d3)
-                        "static_mask": "static_mask", # (b, l)
-                        # recurrent memory
-                        "recur_image_emb": "recur_image_emb", # (b, t, v, p, d1)
-                        "recur_pos_emb": "recur_pos_emb", # (b, t, v, p, d2)
-                        "recur_state_emb": "recur_state_emb", # (b, t, d3)
-                        "recur_mask": "recur_mask",
-                        # symbolic memory
-                        "simple_subgoal": "simple_subgoal",
-                        "grounded_subgoal": "grounded_subgoal",
-                    }
-                )
-            ]
+            inputs=[_transforms.RepackTransform(repack_dict)]
         )
 
         data_transforms = _transforms.Group(
@@ -515,6 +516,19 @@ class TrainConfig:
 
     # If true, will enable wandb logging.
     wandb_enabled: bool = True
+    wandb_entity: str | None = None
+
+    # Skip the cluster-specific double-run warmup in scripts/train.py.
+    skip_tentative_run: bool = False
+
+    # Phase 1 scripted macro-prompt & task-split dataset controls
+    init_ckpt_path: str | None = None
+    use_scripted_prompts: bool = False
+    scripts_manifest_path: str | None = None
+    turn0_sample_prob: float = 0.70
+    grounding_jitter_px: int = 8
+    only_tasks: str = ""
+    exclude_tasks: str = ""
 
     # Used to pass metadata to the policy server.
     policy_metadata: dict[str, Any] | None = None
@@ -617,6 +631,48 @@ _CONFIGS = [
         num_workers=4,
         ema_decay=0.999,
         fsdp_devices=4,
+    ),
+    TrainConfig(
+        name="mme_vla_suite_scripted",
+        model=history_pi0.HistoryPi0Config(
+            pi05=True,
+            action_horizon=20,
+            use_history=True,
+            history_config="perceptual-framesamp-modul.yaml",
+            discrete_state_input=False,
+            max_token_len=256,
+            use_done_head=True,
+            done_loss_weight=0.2,
+            done_pos_weight=10.0,
+        ),
+        data=RoboMMEDataConfig(
+            repo_id="robomme",
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        batch_size=64,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2e-5,
+            decay_steps=8_000,
+            decay_lr=2e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        # Full fine-tuning of PaliGemma + Action Expert + FrameSamp+Modul + done_head (only vision encoder frozen).
+        freeze_filter=history_pi0.HistoryPi0Config().get_freeze_filter(),
+        # Warm-start from pretrained perceptual-framesamp-modul; MMEVLAWeightLoader cleanly merges
+        # existing weights while initializing the newly added `done_head` from scratch.
+        weight_loader=MMEVLAWeightLoader(
+            "runs/ckpts/mme_vla_suite/perceptual-framesamp-modul/79999/params",
+        ),
+        num_train_steps=8_000,
+        save_interval=2_000,
+        keep_period=2_000,
+        num_workers=4,
+        ema_decay=0.995,
+        fsdp_devices=4,
+        skip_tentative_run=True,
+        use_scripted_prompts=True,
+        dataset_path="data/robomme_scripted_200",
     ),
 ]
 

@@ -302,13 +302,27 @@ class MemoryBuffer:
     
     
     def _prepare_frame_sampling(self, history_feats, indices_to_load, token_budget, token_per_image):
-        spatial_size = str(int(math.sqrt(token_per_image)))
+        spatial_size_int = int(math.sqrt(token_per_image))
+        spatial_size = str(spatial_size_int)
         spatial_key = f"{spatial_size}x{spatial_size}"
         max_size = token_budget // (token_per_image * self.num_views)
-        
 
-        sampled_img_emb = self._load_emb(history_feats, indices_to_load, f"image_emb_{spatial_key}")
-        sampled_pos_emb = self._load_emb(history_feats, indices_to_load, f"pos_emb_{spatial_key}")
+        sampled_img_emb = self._load_emb(history_feats, indices_to_load, f"image_emb_{spatial_key}").astype(np.float32)
+        pos_key = f"pos_emb_{spatial_key}"
+        if pos_key in history_feats[indices_to_load[0]]:
+            sampled_pos_emb = self._load_emb(history_feats, indices_to_load, pos_key)
+        else:
+            # Compact 4x4-only dataset format omits pos_emb from disk; recompute in RAM via pure NumPy.
+            if not hasattr(self, "_numpy_pos_embedder") or self._numpy_pos_embedder is None:
+                from mme_vla_suite.shared.posemb_3d import PosEmb3DNumpy
+
+                self._numpy_pos_embedder = PosEmb3DNumpy(dim=self.pos_emb_dim)
+            pos_flat = np.asarray(
+                [idx * self.num_views + v for idx in indices_to_load for v in range(self.num_views)],
+                dtype=np.int32,
+            )
+            pe_flat = self._numpy_pos_embedder(pos_flat, spatial_size_int)  # (L*V, P, D)
+            sampled_pos_emb = pe_flat.reshape(len(indices_to_load), self.num_views, token_per_image, self.pos_emb_dim)
         sampled_state_emb = self._load_emb(history_feats, indices_to_load, "state_emb")
         mask = np.ones((sampled_img_emb.shape[0]), dtype=np.bool_)
                 

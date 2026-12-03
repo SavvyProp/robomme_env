@@ -82,6 +82,11 @@ class HistoryPi0Config(Pi0Config):
     history_config: str | None = None  # history config
     max_token_len: int = 64
 
+    # Built-in script completion detection head (SeqVLA-style, attached to Action Expert features)
+    use_done_head: bool = False
+    done_loss_weight: float = 0.2
+    done_pos_weight: float = 10.0
+
     @override
     def create(self, rng: at.KeyArrayLike) -> "HistoryPi0":
         # Load the history config if it's specified
@@ -198,6 +203,13 @@ class HistoryPi0Config(Pi0Config):
                         f"Not supported representation type: {self.history_config.representation_type}"
                     )
 
+            if self.use_done_head:
+                observation_spec = dataclasses.replace(
+                    observation_spec,
+                    done_label=jax.ShapeDtypeStruct([batch_size], jnp.float32),
+                    done_mask=jax.ShapeDtypeStruct([batch_size], jnp.float32),
+                )
+
         return observation_spec, action_spec
 
     def get_freeze_filter(self) -> nnx.filterlib.Filter:
@@ -223,10 +235,11 @@ class HistoryPi0Config(Pi0Config):
             has_lora = True
 
         if has_lora:
-            # If any lora is used, exclude all lora params and mem params
+            # If any lora is used, exclude all lora params, mem params, and done_head params
             filters.extend([
                 nnx.Not(nnx_utils.PathRegex(".*lora.*")),
                 nnx.Not(nnx_utils.PathRegex(".*mem.*")),
+                nnx.Not(nnx_utils.PathRegex(".*done_head.*")),
             ])
             return nnx.Any(nnx.All(*filters), nnx_utils.PathRegex(".*img.*"))
         else:      
@@ -387,6 +400,11 @@ class HistoryPi0(BaseModel):
         self.action_out_proj = nnx.Linear(
             action_expert_config.width, config.action_dim, rngs=rngs
         )
+        self.use_done_head = config.use_done_head
+        if self.use_done_head:
+            self.done_head = nnx.Linear(
+                action_expert_config.width, 1, rngs=rngs
+            )
 
         # This attribute gets automatically set by model.train() and model.eval().
         self.deterministic = True
@@ -631,21 +649,45 @@ class HistoryPi0(BaseModel):
                 adarms_cond=[None, adarms_cond],
             )
 
-        v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
-        
-        # import pdb; pdb.set_trace()
+        action_hidden = suffix_out[:, -self.action_horizon :]
+        v_t = self.action_out_proj(action_hidden)
+        action_loss = jnp.mean(jnp.square(v_t - u_t), axis=-1)
 
-        return jnp.mean(jnp.square(v_t - u_t), axis=-1), stats
+        if self.use_done_head and observation.done_label is not None:
+            pooled_hidden = jnp.mean(action_hidden, axis=1)
+            done_logit = self.done_head(pooled_hidden).squeeze(-1).astype(jnp.float32)
+            y = observation.done_label.astype(jnp.float32)
+            mask = (
+                observation.done_mask.astype(jnp.float32)
+                if observation.done_mask is not None
+                else jnp.ones_like(y)
+            )
+            pos_w = self.config.done_pos_weight
+            log_weight = 1.0 + (pos_w - 1.0) * y
+            bce = (1.0 - y) * done_logit + log_weight * jax.nn.softplus(-done_logit)
+            done_loss = jnp.sum(bce * mask) / jnp.maximum(jnp.sum(mask), 1.0)
+            total_loss = action_loss + self.config.done_loss_weight * done_loss
+            done_stats = {
+                "action_loss": jnp.mean(action_loss),
+                "done_loss": done_loss,
+                "done_prob_mean": jnp.mean(jax.nn.sigmoid(done_logit)),
+            }
+            if isinstance(stats, dict):
+                stats = {**stats, **done_stats}
+            else:
+                stats = done_stats
+            return total_loss, stats
 
-    @override
-    def sample_actions(
+        return action_loss, stats
+
+    def _sample_actions_internal(
         self,
         rng: at.KeyArrayLike,
         observation: HistAugObservation,
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
-    ) -> Actions:
+    ) -> tuple[Actions, at.Float[at.Array, " b"] | None]:
 
         observation = preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
@@ -697,7 +739,7 @@ class HistoryPi0(BaseModel):
             
 
         def step(carry):
-            x_t, time = carry
+            x_t, time, done_logit = carry
             suffix_tokens, suffix_mask, suffix_ar_mask, _, adarms_cond = (
                 self.embed_suffix(observation, x_t, jnp.broadcast_to(time, batch_size))
             )
@@ -755,17 +797,46 @@ class HistoryPi0(BaseModel):
                 )
 
             assert prefix_out is None
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            action_hidden = suffix_out[:, -self.action_horizon :]
+            v_t = self.action_out_proj(action_hidden)
+            if self.use_done_head:
+                done_logit = self.done_head(jnp.mean(action_hidden, axis=1)).squeeze(-1).astype(jnp.float32)
 
-            return x_t + dt * v_t, time + dt
+            return x_t + dt * v_t, time + dt, done_logit
 
         def cond(carry):
-            x_t, time = carry
+            x_t, time, _ = carry
             # robust to floating-point error
             return time >= -dt / 2
 
-        x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
+        init_done_logit = jnp.zeros((batch_size,), dtype=jnp.float32)
+        x_0, _, final_done_logit = jax.lax.while_loop(cond, step, (noise, 1.0, init_done_logit))
+        done_prob = jax.nn.sigmoid(final_done_logit) if self.use_done_head else None
+        return x_0, done_prob
+
+    @override
+    def sample_actions(
+        self,
+        rng: at.KeyArrayLike,
+        observation: HistAugObservation,
+        *,
+        num_steps: int | at.Int[at.Array, ""] = 10,
+        noise: at.Float[at.Array, "b ah ad"] | None = None,
+    ) -> Actions:
+        x_0, _ = self._sample_actions_internal(rng, observation, num_steps=num_steps, noise=noise)
         return x_0
+
+    def sample_actions_with_done(
+        self,
+        rng: at.KeyArrayLike,
+        observation: HistAugObservation,
+        *,
+        num_steps: int | at.Int[at.Array, ""] = 10,
+        noise: at.Float[at.Array, "b ah ad"] | None = None,
+    ) -> tuple[Actions, at.Float[at.Array, " b"]]:
+        x_0, done_prob = self._sample_actions_internal(rng, observation, num_steps=num_steps, noise=noise)
+        assert done_prob is not None, "sample_actions_with_done requires use_done_head=True"
+        return x_0, done_prob
     
     
     def vision_encode(self, images: at.Float[at.Array, "k v 224 224 3"]):

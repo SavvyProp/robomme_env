@@ -78,12 +78,14 @@ def init_wandb(
         run_id = (ckpt_dir / "wandb_id.txt").read_text().strip()
         wandb.init(id=run_id, resume="must", project=config.project_name)
     else:
-        wandb.init(
-            name=config.exp_name,
-            config=dataclasses.asdict(config),
-            project=config.project_name,
-            entity="daiyp_umich",
-        )
+        wandb_kwargs = {
+            "name": config.exp_name,
+            "config": dataclasses.asdict(config),
+            "project": config.project_name,
+        }
+        if config.wandb_entity:
+            wandb_kwargs["entity"] = config.wandb_entity
+        wandb.init(**wandb_kwargs)
         (ckpt_dir / "wandb_id.txt").write_text(wandb.run.id)
 
     if log_code:
@@ -190,6 +192,9 @@ def init_train_state(
         ckpt_epath = config.checkpoint_dir / str(config.resum_ckpt_id) / "params"
         weight_loader = _weight_loaders.CheckpointWeightLoader(str(ckpt_epath))
         partial_params = _load_weights_and_validate(weight_loader, train_state_shape.params.to_pure_dict())
+    elif config.init_ckpt_path is not None:
+        weight_loader = _config.MMEVLAWeightLoader(config.init_ckpt_path)
+        partial_params = _load_weights_and_validate(weight_loader, train_state_shape.params.to_pure_dict())
     else:
         partial_params = _load_weights_and_validate(
             config.weight_loader, train_state_shape.params.to_pure_dict()
@@ -281,6 +286,10 @@ def train_step(
     }
     if config.model.use_history and hasattr(grads, "mem_encoder"):
         info["mem_enc_norm"] = optax.global_norm(grads.mem_encoder)
+    if isinstance(stats, dict):
+        for done_key in ("action_loss", "done_loss", "done_prob_mean"):
+            if done_key in stats:
+                info[done_key] = stats[done_key]
 
     return new_state, info, stats
 
@@ -366,7 +375,13 @@ def main(config: _config.TrainConfig, tentative_run: bool = False):
         action_horizon=config.model.action_horizon,
         batch_size=config.batch_size,
         num_workers=config.num_workers,
-        seed=config.seed
+        seed=config.seed,
+        use_scripted_prompts=config.use_scripted_prompts,
+        scripts_manifest_path=config.scripts_manifest_path,
+        turn0_sample_prob=config.turn0_sample_prob,
+        grounding_jitter_px=config.grounding_jitter_px,
+        only_tasks=tuple(t for t in config.only_tasks.split(",") if t),
+        exclude_tasks=tuple(t for t in config.exclude_tasks.split(",") if t),
     )
     data_iter = iter(data_loader)
     batch = next(data_iter)
@@ -454,6 +469,8 @@ def main(config: _config.TrainConfig, tentative_run: bool = False):
 
 
 if __name__ == "__main__":
-    main(_config.cli(), tentative_run=True)
-    time.sleep(20)
-    main(_config.cli())
+    cfg = _config.cli()
+    if not cfg.skip_tentative_run:
+        main(cfg, tentative_run=True)
+        time.sleep(20)
+    main(cfg)

@@ -46,8 +46,63 @@ img1_tok1 | img1_tok2 | ... | img1_tokN |  img2_tok1 | img2_tok2 | ...
 
 """
 
-import jax.numpy as jnp
-import einops
+import numpy as np
+
+try:
+    import einops
+    import jax.numpy as jnp
+except ImportError:  # Allow importing PosEmb3DNumpy in CPU-only / non-JAX environments
+    einops = None  # type: ignore[assignment]
+    jnp = None  # type: ignore[assignment]
+
+
+class PosEmb3DNumpy:
+    """Pure-NumPy equivalent of `PosEmb3D` for multiprocessing DataLoader workers.
+
+    Allows compact datasets to omit `pos_emb_4x4` from disk (~260 GB saved across 1,600 eps)
+    and recompute bit-equivalent 3D positional embeddings in RAM without touching JAX.
+    """
+
+    def __init__(self, dim: int, temporal_base: int = 10_000, spatial_base: int = 1_000):
+        self.dim = dim
+        assert dim % 6 == 0, "dim must be divisible by 6"
+        width = dim // 6
+        omega = np.arange(width, dtype=np.float32) / (width - 1)
+        self.temporal_omega = (1.0 / (temporal_base**omega)).astype(np.float32)
+        self.spatial_omega = (1.0 / (spatial_base**omega)).astype(np.float32)
+
+        self.spatial_pe = {
+            8: self._compute_spatial_pe(8, step=2, offset=1),
+            4: self._compute_spatial_pe(4, step=4, offset=2),
+            2: self._compute_spatial_pe(2, step=8, offset=4),
+        }
+        self.temporal_pe = self._compute_temporal_pe(max_length=2048)
+
+    def _compute_spatial_pe(self, size: int, step: int, offset: int) -> np.ndarray:
+        y, x = np.mgrid[:size, :size]
+        y = (step * y + offset).astype(np.float32).reshape(-1)
+        x = (step * x + offset).astype(np.float32).reshape(-1)
+        y_ang = np.einsum("m,d->md", y, self.spatial_omega)
+        x_ang = np.einsum("m,d->md", x, self.spatial_omega)
+        return np.concatenate([np.sin(y_ang), np.cos(y_ang), np.sin(x_ang), np.cos(x_ang)], axis=-1).astype(
+            np.float32
+        )
+
+    def _compute_temporal_pe(self, max_length: int = 2048) -> np.ndarray:
+        pos = np.arange(max_length, dtype=np.float32)
+        sinusoid_input = np.einsum("m,d->md", pos, self.temporal_omega)
+        return np.concatenate([np.sin(sinusoid_input), np.cos(sinusoid_input)], axis=-1).astype(np.float32)
+
+    def __call__(self, pos: np.ndarray, spatial_size: int) -> np.ndarray:
+        pos_arr = np.asarray(pos, dtype=np.int32)
+        max_length = int(pos_arr.max()) + 1
+        if max_length > self.temporal_pe.shape[0]:
+            self.temporal_pe = self._compute_temporal_pe(max_length * 2)
+        assert spatial_size in (8, 4, 2), "spatial_size must be 8, 4, or 2"
+        hw = spatial_size * spatial_size
+        t_pe = np.repeat(self.temporal_pe[pos_arr][:, None, :], hw, axis=1)
+        s_pe = np.repeat(self.spatial_pe[spatial_size][None, :, :], pos_arr.shape[0], axis=0)
+        return np.concatenate([t_pe, s_pe], axis=-1).astype(np.float32)
 
 
 class PosEmb3D:
